@@ -7,9 +7,9 @@
  *   dist/tokscale-auto-publish-<version>.tgz.sha256
  *   dist/SHA256SUMS.txt
  *
- * Host runtime packages (`effect`, `@t3tools/plugin-api`, `@t3tools/contracts`,
- * `@effect/platform-node*`) stay external because p0code's plugin installer symlinks
- * them into the installed plugin directory.
+ * The bundle is self-contained: everything but `node:*` is bundled in. The packaged desktop app
+ * inlines its own copies of `effect` and `@t3tools/plugin-api`, so there is nothing on disk for an
+ * installed plugin to import.
  *
  * Usage:
  *   node scripts/build-bundle.mjs
@@ -21,9 +21,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  realpathSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -34,13 +32,6 @@ import util from "node:util";
 
 const PLUGIN_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const OUT_DIR = path.join(PLUGIN_DIR, "dist");
-const HOST_EXTERNALS = [
-  "effect",
-  "@t3tools/plugin-api",
-  "@t3tools/contracts",
-  "@effect/platform-node",
-  "@effect/platform-node-shared",
-];
 
 function findEsbuild() {
   const candidates = [
@@ -66,56 +57,6 @@ function findEsbuild() {
   }
 }
 
-function findHostRoot() {
-  const candidates = [
-    process.env.P0CODE_REPO,
-    path.resolve(PLUGIN_DIR, "../.."),
-  ].filter(Boolean);
-  for (const root of candidates) {
-    if (existsSync(path.join(root, "packages/plugin-api/package.json"))) {
-      return root;
-    }
-  }
-  return null;
-}
-
-function resolveHostPackageDirs(hostRoot) {
-  const searchRoots = [
-    path.join(hostRoot, "apps/server/node_modules"),
-    path.join(hostRoot, "packages/plugin-api/node_modules"),
-    path.join(hostRoot, "node_modules"),
-    path.join(hostRoot, "node_modules/.pnpm/node_modules"),
-  ];
-  const resolved = {};
-  for (const name of HOST_EXTERNALS) {
-    for (const root of searchRoots) {
-      const candidate = path.join(root, ...name.split("/"));
-      const pkgPath = path.join(candidate, "package.json");
-      if (existsSync(pkgPath)) {
-        const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
-        if (pkg.name === name) {
-          resolved[name] = realpathSync(candidate);
-          break;
-        }
-      }
-    }
-    if (!resolved[name]) {
-      throw new Error(`Could not resolve host external ${name} from ${hostRoot}`);
-    }
-  }
-  return resolved;
-}
-
-function linkHostPackages(targetDir, packageDirs) {
-  const nm = path.join(targetDir, "node_modules");
-  mkdirSync(nm, { recursive: true });
-  for (const [name, sourceDir] of Object.entries(packageDirs)) {
-    const dest = path.join(nm, ...name.split("/"));
-    mkdirSync(path.dirname(dest), { recursive: true });
-    symlinkSync(sourceDir, dest, "dir");
-  }
-}
-
 function sha256File(filePath) {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
 }
@@ -134,29 +75,15 @@ await esbuild.build({
   format: "esm",
   platform: "node",
   target: "node22",
-  external: [
-    ...HOST_EXTERNALS,
-    "effect/*",
-    "@effect/platform-node/*",
-    "node:*",
-  ],
+  external: ["node:*"],
 });
 
-// Load the built plugin.mjs against the host externals to extract its exact manifest and verify
-// the installer's contract (`default.manifest` deep-equals `manifest.json`, `default.start` is Effect).
-const hostRoot = findHostRoot();
-if (hostRoot === null) {
-  throw new Error(
-    "Could not locate p0code checkout to verify bundle imports. Set P0CODE_REPO=/path/to/p0code.",
-  );
-}
-
+// Load the built plugin.mjs from an empty folder, as the packaged app does, to prove it imports
+// nothing but `node:*`, extract its exact manifest and check the installer's contract.
 const stageDir = path.join(os.tmpdir(), `p0-tokscale-bundle-verify-${process.pid}-${Date.now()}`);
 mkdirSync(stageDir, { recursive: true });
 let manifest;
 try {
-  const hostPackages = resolveHostPackageDirs(hostRoot);
-  linkHostPackages(stageDir, hostPackages);
   const stagedBundle = path.join(stageDir, "plugin.mjs");
   writeFileSync(stagedBundle, readFileSync(bundlePath));
   const imported = await import(`${pathToFileURL(stagedBundle).href}?t=${Date.now()}`);
@@ -169,10 +96,7 @@ try {
   ) {
     throw new Error("Bundled plugin.mjs default export is not a valid Plugin.");
   }
-  const effectMod = await import(
-    pathToFileURL(path.join(hostPackages.effect, "dist/Effect.js")).href
-  );
-  if (!effectMod.isEffect(exported.start)) {
+  if (typeof exported.start !== "object" || exported.start === null) {
     throw new Error("Bundled plugin.mjs default.start is not an Effect.");
   }
   manifest = exported.manifest;
