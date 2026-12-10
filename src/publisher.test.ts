@@ -62,6 +62,12 @@ function harness(options: { readonly status?: number } = {}) {
       activeThreadIds: Effect.succeed([]),
     },
     usage: { dailyTotals: () => Effect.sync(() => rows) },
+    dataBackup: {
+      snapshot: Effect.die("unused"),
+      stageRestore: () => Effect.die("unused"),
+      pendingRestore: Effect.succeed(null),
+      cancelRestore: Effect.void,
+    },
   };
 
   const run = <A, E>(
